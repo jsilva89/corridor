@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CORRIDOR</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #07070a;
+    overflow: hidden;
+    font-family: "Courier New", Courier, monospace;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap {
+    width: 100%; height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #050508;
+  }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    background: #000;
+    cursor: crosshair;
+    box-shadow: 0 0 0 2px #1a1a22, 0 12px 40px rgba(0,0,0,0.7);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="view" width="320" height="200"></canvas></div>
+<script>
+(function () {
+  "use strict";
+
+  // --- constants ---
+  var W = 320, H = 200, TEX = 64;
+  var MAP_W = 20, MAP_H = 20;
+  var FOV = 66 * Math.PI / 180;
+  var PLANE = Math.tan(FOV / 2);
+  var TILE_SOLID = 4; // 1-4 are walls/doors
+
+  var canvas = document.getElementById("view");
+  var ctx = canvas.getContext("2d", { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  // --- map: 1 brick  2 stone  3 metal  4 door  8 exit  P start  E enemy  A ammo  H health ---
+  var RAW = [
+    "11111111111111111111",
+    "1P.......1.........1",
+    "1........1....E....1",
+    "1........1..11111..1",
+    "1........4.........1",
+    "1...E....1.........1",
+    "11114111111111411111",
+    "1........333.......1",
+    "1...E....333...E...1",
+    "1........333.......1",
+    "1..222.......222...1",
+    "1..2A2.......2H2...1",
+    "1..2.2.......2.2...1",
+    "1......E...........1",
+    "1........333.......1",
+    "11114111133311141111",
+    "1........1....E....1",
+    "1...E....1.....E...1",
+    "1........4........81",
+    "11111111111111111111"
+  ];
+
+  var map = new Uint8Array(MAP_W * MAP_H);
+  var map0 = new Uint8Array(MAP_W * MAP_H);
+  var spawns = { player: { x: 1.5, y: 1.5 }, enemies: [], items: [] };
+
+  function parseMap() {
+    spawns.enemies = [];
+    spawns.items = [];
+    for (var y = 0; y < MAP_H; y++) {
+      var row = RAW[y];
+      if (row.length !== MAP_W) throw new Error("row " + y + " len " + row.length);
+      for (var x = 0; x < MAP_W; x++) {
+        var ch = row.charAt(x);
+        var v = 0;
+        if (ch === "1" || ch === "2" || ch === "3" || ch === "4") v = ch.charCodeAt(0) - 48;
+        else if (ch === "8") v = 8;
+        else if (ch === "P") { spawns.player = { x: x + 0.5, y: y + 0.5 }; v = 0; }
+        else if (ch === "E") { spawns.enemies.push({ x: x + 0.5, y: y + 0.5 }); v = 0; }
+        else if (ch === "A") { spawns.items.push({ x: x + 0.5, y: y + 0.5, kind: "ammo" }); v = 0; }
+        else if (ch === "H") { spawns.items.push({ x: x + 0.5, y: y + 0.5, kind: "health" }); v = 0; }
+        map[y * MAP_W + x] = v;
+      }
+    }
+    // extra pickups so the run stays fun
+    spawns.items.push({ x: 2.5, y: 2.5, kind: "ammo" });
+    spawns.items.push({ x: 17.5, y: 17.5, kind: "health" });
+    map0.set(map);
+  }
+
+  function cell(x, y) {
+    var ix = x | 0, iy = y | 0;
+    if (ix < 0 || iy < 0 || ix >= MAP_W || iy >= MAP_H) return 1;
+    return map[iy * MAP_W + ix];
+  }
+  function solid(x, y) {
+    var c = cell(x, y);
+    return c >= 1 && c <= TILE_SOLID;
+  }
+
+  // --- seeded rng for textures ---
+  function rng(seed) {
+    var a = seed | 0;
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function makeCanvas(s) {
+    var c = document.createElement("canvas");
+    c.width = c.height = s;
+    var g = c.getContext("2d");
+    g.imageSmoothingEnabled = false;
+    return { c: c, g: g };
+  }
+
+  function genBrick() {
+    var o = makeCanvas(TEX), g = o.g, r = rng(7);
+    g.fillStyle = "#3a2420";
+    g.fillRect(0, 0, TEX, TEX);
+    var bh = 8, bw = 16;
+    for (var y = 0; y < TEX; y += bh) {
+      var off = ((y / bh) & 1) ? bw / 2 : 0;
+      for (var x = -bw; x < TEX; x += bw) {
+        var v = 110 + (r() * 40) | 0;
+        g.fillStyle = "rgb(" + v + "," + ((v * 0.42) | 0) + "," + ((v * 0.32) | 0) + ")";
+        g.fillRect(x + off + 1, y + 1, bw - 2, bh - 2);
+        g.fillStyle = "rgba(255,180,140,0.12)";
+        g.fillRect(x + off + 1, y + 1, bw - 2, 1);
+      }
+    }
+    return o.c;
+  }
+
+  function genStone() {
+    var o = makeCanvas(TEX), g = o.g, r = rng(19);
+    g.fillStyle = "#5a5854";
+    g.fillRect(0, 0, TEX, TEX);
+    for (var i = 0; i < 900; i++) {
+      var n = (70 + r() * 70) | 0;
+      g.fillStyle = "rgb(" + n + "," + (n - 2) + "," + (n - 6) + ")";
+      g.fillRect((r() * TEX) | 0, (r() * TEX) | 0, 1 + (r() * 3) | 0, 1 + (r() * 3) | 0);
+    }
+    g.strokeStyle = "rgba(20,18,16,0.45)";
+    g.lineWidth = 1;
+    for (i = 0; i < 8; i++) {
+      g.beginPath();
+      g.moveTo(r() * TEX, r() * TEX);
+      g.lineTo(r() * TEX, r() * TEX);
+      g.stroke();
+    }
+    return o.c;
+  }
+
+  function genMetal() {
+    var o = makeCanvas(TEX), g = o.g, r = rng(31);
+    g.fillStyle = "#2a3036";
+    g.fillRect(0, 0, TEX, TEX);
+    for (var y = 0; y < TEX; y += 16) {
+      for (var x = 0; x < TEX; x += 16) {
+        var n = 48 + (r() * 22) | 0;
+        g.fillStyle = "rgb(" + n + "," + (n + 4) + "," + (n + 10) + ")";
+        g.fillRect(x + 1, y + 1, 14, 14);
+        g.fillStyle = "#1a1e22";
+        g.fillRect(x + 1, y + 1, 14, 1);
+        g.fillStyle = "#6a7884";
+        // rivets
+        [[3, 3], [12, 3], [3, 12], [12, 12]].forEach(function (p) {
+          g.fillRect(x + p[0], y + p[1], 2, 2);
+        });
+      }
+    }
+    return o.c;
+  }
+
+  function genDoor() {
+    var o = makeCanvas(TEX), g = o.g;
+    g.fillStyle = "#2a1c10";
+    g.fillRect(0, 0, TEX, TEX);
+    for (var x = 2; x < TEX; x += 10) {
+      g.fillStyle = x % 20 === 2 ? "#5a3a20" : "#4a3018";
+      g.fillRect(x, 2, 8, TEX - 4);
+      g.fillStyle = "rgba(0,0,0,0.25)";
+      g.fillRect(x + 7, 2, 1, TEX - 4);
+    }
+    g.fillStyle = "#c8a050";
+    g.fillRect(28, 30, 8, 6);
+    g.fillStyle = "#1a1208";
+    g.fillRect(0, 0, TEX, 3);
+    g.fillRect(0, TEX - 3, TEX, 3);
+    return o.c;
+  }
+
+  function genEnemy() {
+    var o = makeCanvas(TEX), g = o.g;
+    g.clearRect(0, 0, TEX, TEX);
+    // boots
+    g.fillStyle = "#1a1814";
+    g.fillRect(20, 58, 10, 6);
+    g.fillRect(34, 58, 10, 6);
+    // legs
+    g.fillStyle = "#1c3c3c";
+    g.fillRect(21, 42, 9, 17);
+    g.fillRect(34, 42, 9, 17);
+    // torso / teal sentry suit
+    g.fillStyle = "#247070";
+    g.fillRect(18, 22, 28, 22);
+    g.fillStyle = "#1a5858";
+    g.fillRect(18, 32, 28, 4);
+    // shoulders
+    g.fillStyle = "#2a8880";
+    g.fillRect(14, 22, 8, 10);
+    g.fillRect(42, 22, 8, 10);
+    // helmet
+    g.fillStyle = "#2a2e38";
+    g.fillRect(22, 8, 20, 16);
+    g.fillStyle = "#3a404c";
+    g.fillRect(24, 8, 16, 4);
+    // visor glow
+    g.fillStyle = "#40f0c8";
+    g.fillRect(24, 14, 16, 6);
+    g.fillStyle = "#e8fff8";
+    g.fillRect(26, 15, 6, 2);
+    // gun arm
+    g.fillStyle = "#c4a070";
+    g.fillRect(46, 26, 8, 7);
+    g.fillStyle = "#222428";
+    g.fillRect(50, 24, 14, 6);
+    g.fillRect(60, 22, 3, 4);
+    return o.c;
+  }
+
+  function genAmmo() {
+    var o = makeCanvas(TEX), g = o.g;
+    g.clearRect(0, 0, TEX, TEX);
+    g.fillStyle = "#6a5028";
+    g.fillRect(16, 28, 32, 24);
+    g.fillStyle = "#8a6a38";
+    g.fillRect(16, 28, 32, 8);
+    g.fillStyle = "#c8a040";
+    g.fillRect(22, 20, 6, 12);
+    g.fillRect(30, 18, 6, 14);
+    g.fillRect(38, 21, 6, 11);
+    g.fillStyle = "#2a2010";
+    g.strokeStyle = "#2a2010";
+    g.strokeRect(16.5, 28.5, 31, 23);
+    return o.c;
+  }
+
+  function genMed() {
+    var o = makeCanvas(TEX), g = o.g;
+    g.clearRect(0, 0, TEX, TEX);
+    g.fillStyle = "#d8d8d0";
+    g.fillRect(18, 22, 28, 28);
+    g.fillStyle = "#b02020";
+    g.fillRect(28, 26, 8, 20);
+    g.fillRect(22, 32, 20, 8);
+    g.fillStyle = "#808078";
+    g.strokeRect(18.5, 22.5, 27, 27);
+    return o.c;
+  }
+
+  var texBrick, texStone, texMetal, texDoor, texEnemy, texAmmo, texMed;
+  var wallTex = [];
+
+  function initTextures() {
+    texBrick = genBrick();
+    texStone = genStone();
+    texMetal = genMetal();
+    texDoor = genDoor();
+    texEnemy = genEnemy();
+    texAmmo = genAmmo();
+    texMed = genMed();
+    wallTex = [null, texBrick, texStone, texMetal, texDoor];
+  }
+
+  // --- audio ---
+  var ac = null, muted = false;
+
+  function ensureAudio() {
+    if (!ac) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) ac = new AC();
+    }
+    if (ac && ac.state === "suspended") ac.resume();
+  }
+
+  function beep(freq, dur, type, vol, slide) {
+    if (muted || !ac) return;
+    var o = ac.createOscillator();
+    var g = ac.createGain();
+    o.type = type || "square";
+    o.frequency.setValueAtTime(freq, ac.currentTime);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), ac.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.07, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  }
+
+  function noise(dur, vol, cutoff) {
+    if (muted || !ac) return;
+    var n = (ac.sampleRate * dur) | 0;
+    var buf = ac.createBuffer(1, n, ac.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    var src = ac.createBufferSource();
+    src.buffer = buf;
+    var f = ac.createBiquadFilter();
+    f.type = "lowpass";
+    f.frequency.value = cutoff || 1600;
+    var g = ac.createGain();
+    g.gain.value = vol || 0.12;
+    src.connect(f); f.connect(g); g.connect(ac.destination);
+    src.start();
+  }
+
+  function sfxShoot() { noise(0.09, 0.16, 1800); beep(180, 0.07, "square", 0.04, -80); }
+  function sfxDry() { beep(220, 0.04, "square", 0.05); }
+  function sfxHit() { beep(520, 0.08, "square", 0.06, -200); }
+  function sfxHurt() { beep(90, 0.16, "sawtooth", 0.08, -40); }
+  function sfxPickup() { beep(440, 0.08, "square", 0.06); setTimeout(function () { beep(660, 0.1, "square", 0.06); }, 70); }
+  function sfxDie() { beep(200, 0.25, "sawtooth", 0.07, -150); }
+  function sfxDoor() { beep(140, 0.18, "triangle", 0.05, -60); }
+  function sfxWin() { beep(523, 0.15, "square", 0.06); setTimeout(function () { beep(659, 0.15, "square", 0.06); }, 140); setTimeout(function () { beep(784, 0.28, "square", 0.07); }, 280); }
+  function sfxLose() { beep(160, 0.4, "sawtooth", 0.08, -100); }
+
+  // --- game state ---
+  var state = "title"; // title | play | win | dead
+  var player, enemies, items;
+  var ammo, showMap, gunKick, muzzleFlash, hurtFlash, shootCd, walkCycle, moving;
+  var zbuf = new Float32Array(W);
+  var time = 0;
+  var keys = Object.create(null);
+
+  function resetGame() {
+    map.set(map0);
+    player = {
+      x: spawns.player.x,
+      y: spawns.player.y,
+      angle: 1.05,
+      hp: 100
+    };
+    enemies = spawns.enemies.map(function (e) {
+      return {
+        x: e.x, y: e.y, hp: 50, dead: false, deathT: 0,
+        alert: false, atk: 0, tex: texEnemy, scale: 0.85
+      };
+    });
+    items = spawns.items.map(function (it, i) {
+      return {
+        x: it.x, y: it.y, kind: it.kind, gone: false,
+        tex: it.kind === "ammo" ? texAmmo : texMed,
+        scale: 0.45, phase: i * 1.7, bob: true
+      };
+    });
+    ammo = 22;
+    showMap = false;
+    gunKick = 0;
+    muzzleFlash = 0;
+    hurtFlash = 0;
+    shootCd = 0;
+    walkCycle = 0;
+    moving = false;
+  }
+
+  function hasLOS(x0, y0, x1, y1) {
+    var dx = x1 - x0, dy = y1 - y0;
+    var dist = Math.hypot(dx, dy);
+    var steps = Math.ceil(dist * 10);
+    if (steps < 1) return true;
+    dx /= steps; dy /= steps;
+    var x = x0, y = y0;
+    for (var i = 0; i < steps; i++) {
+      x += dx; y += dy;
+      if (solid(x, y)) return false;
+    }
+    return true;
+  }
+
+  function tryMove(ent, nx, ny, rad) {
+    rad = rad || 0.18;
+    if (!solid(nx - rad, ent.y) && !solid(nx + rad, ent.y) &&
+        !solid(nx, ent.y - rad) && !solid(nx, ent.y + rad)) ent.x = nx;
+    if (!solid(ent.x, ny - rad) && !solid(ent.x, ny + rad) &&
+        !solid(ent.x - rad, ny) && !solid(ent.x + rad, ny)) ent.y = ny;
+  }
+
+  function openNearbyDoors() {
+    var px = player.x | 0, py = player.y | 0;
+    for (var y = py - 1; y <= py + 1; y++) {
+      for (var x = px - 1; x <= px + 1; x++) {
+        if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) continue;
+        if (map[y * MAP_W + x] === 4) {
+          var dx = x + 0.5 - player.x, dy = y + 0.5 - player.y;
+          if (dx * dx + dy * dy < 1.45) {
+            map[y * MAP_W + x] = 0;
+            sfxDoor();
+          }
+        }
+      }
+    }
+  }
+
+  function tryShoot() {
+    if (state !== "play") return;
+    if (shootCd > 0) return;
+    if (ammo <= 0) { sfxDry(); shootCd = 0.18; return; }
+    ammo--;
+    shootCd = 0.28;
+    gunKick = 1;
+    muzzleFlash = 0.09;
+    sfxShoot();
+
+    var best = null, bestD = 18;
+    for (var i = 0; i < enemies.length; i++) {
+      var e = enemies[i];
+      if (e.dead) continue;
+      var dx = e.x - player.x, dy = e.y - player.y;
+      var dist = Math.hypot(dx, dy);
+      var ang = Math.atan2(dy, dx);
+      var da = ang - player.angle;
+      while (da > Math.PI) da -= Math.PI * 2;
+      while (da < -Math.PI) da += Math.PI * 2;
+      var cone = 0.14 + 0.02 * dist;
+      if (Math.abs(da) < cone && dist < bestD && hasLOS(player.x, player.y, e.x, e.y)) {
+        best = e; bestD = dist;
+      }
+    }
+    if (best) {
+      best.hp -= 26;
+      sfxHit();
+      if (best.hp <= 0) {
+        best.dead = true;
+        best.deathT = 0;
+        best.alert = false;
+        sfxDie();
+      } else {
+        best.alert = true;
+      }
+    }
+  }
+
+  function update(dt) {
+    time += dt;
+    gunKick = Math.max(0, gunKick - dt * 7);
+    muzzleFlash = Math.max(0, muzzleFlash - dt * 11);
+    hurtFlash = Math.max(0, hurtFlash - dt * 2.4);
+    if (shootCd > 0) shootCd -= dt;
+
+    if (state === "title") {
+      player.angle = 0.35 + Math.sin(time * 0.35) * 0.18;
+      return;
+    }
+    if (state !== "play") return;
+
+    var run = keys.ShiftLeft || keys.ShiftRight;
+    var speed = run ? 4.3 : 2.7;
+    var fwd = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+    var strafe = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+    var c = Math.cos(player.angle), s = Math.sin(player.angle);
+    var mx = (c * fwd + (-s) * strafe) * speed * dt;
+    var my = (s * fwd + (c) * strafe) * speed * dt;
+    moving = !!(fwd || strafe);
+    if (moving) {
+      tryMove(player, player.x + mx, player.y + my, 0.2);
+      walkCycle += dt * (run ? 14 : 10);
+    } else {
+      walkCycle *= 1 - Math.min(1, dt * 6);
+    }
+
+    if (keys.Space) tryShoot();
+
+    openNearbyDoors();
+
+    // pickups
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (it.gone) continue;
+      var dx = it.x - player.x, dy = it.y - player.y;
+      if (dx * dx + dy * dy < 0.42) {
+        it.gone = true;
+        if (it.kind === "ammo") ammo += 12;
+        else player.hp = Math.min(100, player.hp + 35);
+        sfxPickup();
+      }
+    }
+
+    // enemies
+    for (i = 0; i < enemies.length; i++) {
+      var e = enemies[i];
+      if (e.dead) {
+        e.deathT += dt;
+        continue;
+      }
+      dx = player.x - e.x; dy = player.y - e.y;
+      var dist = Math.hypot(dx, dy);
+      if (!e.alert && dist < 11 && hasLOS(e.x, e.y, player.x, player.y)) e.alert = true;
+      if (e.alert) {
+        if (dist > 0.9) {
+          var sp = 1.55 * dt;
+          tryMove(e, e.x + dx / dist * sp, e.y + dy / dist * sp, 0.2);
+        } else {
+          e.atk -= dt;
+          if (e.atk <= 0) {
+            e.atk = 0.62;
+            player.hp -= 8;
+            hurtFlash = 0.35;
+            sfxHurt();
+            if (player.hp <= 0) {
+              player.hp = 0;
+              state = "dead";
+              sfxLose();
+            }
+          }
+        }
+      }
+    }
+
+    if (cell(player.x, player.y) === 8) {
+      state = "win";
+      sfxWin();
+    }
+  }
+
+  // --- renderer ---
+  function drawWorld() {
+    // ceiling / floor (floor darkens toward the horizon)
+    ctx.fillStyle = "#14141e";
+    ctx.fillRect(0, 0, W, H / 2);
+    var grd = ctx.createLinearGradient(0, H / 2, 0, H);
+    grd.addColorStop(0, "#0c0c10");
+    grd.addColorStop(0.45, "#1a1814");
+    grd.addColorStop(1, "#2c261c");
+    ctx.fillStyle = grd;
+    ctx.fillRect(0, H / 2, W, H / 2);
+
+    var posX = player.x, posY = player.y;
+    var dirX = Math.cos(player.angle), dirY = Math.sin(player.angle);
+    var planeX = -dirY * PLANE, planeY = dirX * PLANE;
+
+    for (var x = 0; x < W; x++) {
+      var cameraX = 2 * x / W - 1;
+      var rayDirX = dirX + planeX * cameraX;
+      var rayDirY = dirY + planeY * cameraX;
+
+      var mapX = posX | 0, mapY = posY | 0;
+      var deltaDistX = rayDirX === 0 ? 1e30 : Math.abs(1 / rayDirX);
+      var deltaDistY = rayDirY === 0 ? 1e30 : Math.abs(1 / rayDirY);
+
+      var stepX, stepY, sideDistX, sideDistY;
+      if (rayDirX < 0) { stepX = -1; sideDistX = (posX - mapX) * deltaDistX; }
+      else { stepX = 1; sideDistX = (mapX + 1 - posX) * deltaDistX; }
+      if (rayDirY < 0) { stepY = -1; sideDistY = (posY - mapY) * deltaDistY; }
+      else { stepY = 1; sideDistY = (mapY + 1 - posY) * deltaDistY; }
+
+      // DDA inner loop: jump to the next vertical or horizontal grid line
+      // (whichever is closer) until we hit a solid cell. `side` remembers
+      // which axis we stepped, used later for perp distance and shading.
+      var hit = 0, side = 0, tile = 0, guard = 0;
+      while (hit === 0 && guard++ < 48) {
+        if (sideDistX < sideDistY) {
+          sideDistX += deltaDistX;
+          mapX += stepX;
+          side = 0; // crossed an x-side
+        } else {
+          sideDistY += deltaDistY;
+          mapY += stepY;
+          side = 1; // crossed a y-side
+        }
+        if (mapX < 0 || mapY < 0 || mapX >= MAP_W || mapY >= MAP_H) {
+          hit = 1; tile = 1; break;
+        }
+        tile = map[mapY * MAP_W + mapX];
+        if (tile >= 1 && tile <= TILE_SOLID) hit = 1;
+      }
+
+      var perp;
+      if (side === 0) perp = (mapX - posX + (1 - stepX) / 2) / rayDirX;
+      else perp = (mapY - posY + (1 - stepY) / 2) / rayDirY;
+      if (perp < 0.05) perp = 0.05;
+      zbuf[x] = perp;
+
+      var lineH = (H / perp) | 0;
+      var drawStart = ((H - lineH) / 2) | 0;
+      var drawEnd = drawStart + lineH;
+      if (drawStart < 0) drawStart = 0;
+      if (drawEnd > H) drawEnd = H;
+
+      var wallX = side === 0 ? posY + perp * rayDirY : posX + perp * rayDirX;
+      wallX -= Math.floor(wallX);
+      var texX = (wallX * TEX) | 0;
+      if (side === 0 && rayDirX > 0) texX = TEX - texX - 1;
+      if (side === 1 && rayDirY < 0) texX = TEX - texX - 1;
+      if (texX < 0) texX = 0;
+      if (texX >= TEX) texX = TEX - 1;
+
+      var tex = wallTex[tile] || texBrick;
+      ctx.drawImage(tex, texX, 0, 1, TEX, x, (H - lineH) / 2, 1, lineH);
+
+      var fog = Math.min(0.82, perp * 0.085);
+      if (side === 1) fog = Math.min(0.9, fog + 0.18);
+      ctx.fillStyle = "rgba(0,0,0," + fog + ")";
+      ctx.fillRect(x, drawStart, 1, drawEnd - drawStart);
+    }
+
+    drawSprites(dirX, dirY, planeX, planeY);
+  }
+
+  function drawSprites(dirX, dirY, planeX, planeY) {
+    var list = [];
+    var i;
+    for (i = 0; i < enemies.length; i++) {
+      if (enemies[i].dead && enemies[i].deathT > 1.2) continue;
+      list.push(enemies[i]);
+    }
+    for (i = 0; i < items.length; i++) {
+      if (!items[i].gone) list.push(items[i]);
+    }
+    list.sort(function (a, b) {
+      var da = (a.x - player.x) * (a.x - player.x) + (a.y - player.y) * (a.y - player.y);
+      var db = (b.x - player.x) * (b.x - player.x) + (b.y - player.y) * (b.y - player.y);
+      return db - da;
+    });
+
+    var invDet = 1 / (planeX * dirY - dirX * planeY);
+
+    for (i = 0; i < list.length; i++) {
+      var s = list[i];
+      var spriteX = s.x - player.x;
+      var spriteY = s.y - player.y;
+      var tx = invDet * (dirY * spriteX - dirX * spriteY);
+      var ty = invDet * (-planeY * spriteX + planeX * spriteY);
+      if (ty < 0.08) continue;
+
+      var screenX = (W / 2) * (1 + tx / ty);
+      var sc = s.scale || 1;
+      var spriteH = Math.abs(H / ty) * sc;
+      var collapse = 0;
+      if (s.dead) {
+        collapse = Math.min(1, s.deathT * 1.7);
+        spriteH *= Math.max(0.1, 1 - collapse);
+      }
+      var spriteW = Math.abs(H / ty) * sc;
+      var bob = s.bob ? Math.sin(time * 3.2 + s.phase) * 5 : 0;
+      var drawStartY = (H / 2 - spriteH / 2) + collapse * (H / ty) * 0.35 - bob;
+      var drawStartX = screenX - spriteW / 2;
+      var drawEndX = screenX + spriteW / 2;
+
+      var tex = s.tex;
+      var tw = tex.width, th = tex.height;
+      var x0 = Math.max(0, drawStartX | 0);
+      var x1 = Math.min(W, (drawEndX | 0) + 1);
+      for (var stripe = x0; stripe < x1; stripe++) {
+        if (ty >= zbuf[stripe]) continue;
+        var texX = (((stripe - drawStartX) * tw) / (drawEndX - drawStartX)) | 0;
+        if (texX < 0 || texX >= tw) continue;
+        ctx.drawImage(tex, texX, 0, 1, th, stripe, drawStartY, 1, spriteH);
+      }
+    }
+  }
+
+  function drawWeapon() {
+    if (state === "title") return;
+    var bobX = Math.sin(walkCycle) * (moving ? 5 : 0.8);
+    var bobY = Math.abs(Math.cos(walkCycle)) * (moving ? 3.5 : 0.6);
+    var ox = 196 + bobX;
+    var oy = 112 + bobY + gunKick * 16;
+
+    ctx.save();
+    ctx.translate(ox, oy);
+
+    // sleeve
+    ctx.fillStyle = "#2e2820";
+    ctx.beginPath();
+    ctx.moveTo(18, 92); ctx.lineTo(48, 38); ctx.lineTo(82, 50); ctx.lineTo(72, 92);
+    ctx.fill();
+    ctx.fillStyle = "#3a3228";
+    ctx.fillRect(48, 40, 22, 18);
+
+    // hand
+    ctx.fillStyle = "#c4a070";
+    ctx.fillRect(40, 34, 30, 18);
+    ctx.fillRect(36, 38, 8, 12);
+
+    // pistol
+    ctx.fillStyle = "#1c1c22";
+    ctx.fillRect(6, 28, 22, 8);
+    ctx.fillStyle = "#2a2a32";
+    ctx.fillRect(22, 24, 40, 14);
+    ctx.fillStyle = "#3a3a44";
+    ctx.fillRect(26, 22, 22, 5);
+    ctx.fillStyle = "#18181c";
+    ctx.fillRect(48, 36, 12, 20);
+    ctx.fillStyle = "#4a4030";
+    ctx.fillRect(50, 38, 8, 16);
+    ctx.fillStyle = "#555";
+    ctx.fillRect(8, 27, 4, 3);
+
+    if (muzzleFlash > 0) {
+      var f = muzzleFlash * 90;
+      ctx.fillStyle = "rgba(255,240,160," + Math.min(1, muzzleFlash * 12) + ")";
+      ctx.beginPath(); ctx.arc(4, 32, 7 + f * 0.12, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ff9020";
+      ctx.beginPath(); ctx.arc(2, 32, 4 + f * 0.06, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(-2, 30, 8, 4);
+    }
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    if (state === "title") return;
+
+    // crosshair
+    if (state === "play") {
+      ctx.fillStyle = "rgba(230,220,180,0.7)";
+      ctx.fillRect(158, 98, 5, 1);
+      ctx.fillRect(160, 96, 1, 5);
+    }
+
+    ctx.fillStyle = "#12100e";
+    ctx.fillRect(0, 184, W, 16);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 183, W, 1);
+    ctx.fillStyle = "#3a3428";
+    ctx.fillRect(0, 184, W, 1);
+
+    ctx.font = "bold 10px monospace";
+    ctx.textAlign = "left";
+    ctx.fillStyle = player.hp > 30 ? "#48c048" : "#e03030";
+    ctx.fillText("HP", 6, 195);
+    ctx.fillStyle = "#2a2018";
+    ctx.fillRect(26, 187, 70, 8);
+    ctx.fillStyle = player.hp > 30 ? "#38a038" : "#b01818";
+    ctx.fillRect(26, 187, Math.max(0, 70 * player.hp / 100), 8);
+    ctx.fillStyle = "#e8e0c8";
+    ctx.fillText(String(Math.max(0, player.hp | 0)), 100, 195);
+
+    ctx.fillStyle = ammo > 0 ? "#d8b050" : "#804040";
+    ctx.fillText("AMMO " + ammo, 132, 195);
+
+    ctx.fillStyle = "#6a6860";
+    ctx.fillText("CORRIDOR", 248, 195);
+
+    if (hurtFlash > 0 && state === "play") {
+      ctx.fillStyle = "rgba(160,0,0," + (hurtFlash * 0.45) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  function drawMinimap() {
+    if (!showMap || state === "title") return;
+    var ms = 3, ox = 4, oy = 4;
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.fillRect(ox - 2, oy - 2, MAP_W * ms + 4, MAP_H * ms + 4);
+    for (var y = 0; y < MAP_H; y++) {
+      for (var x = 0; x < MAP_W; x++) {
+        var t = map[y * MAP_W + x];
+        if (t === 1) ctx.fillStyle = "#8a4030";
+        else if (t === 2) ctx.fillStyle = "#6a6860";
+        else if (t === 3) ctx.fillStyle = "#4a5864";
+        else if (t === 4) ctx.fillStyle = "#6a4a20";
+        else if (t === 8) ctx.fillStyle = "#30c060";
+        else ctx.fillStyle = "#1a1a18";
+        ctx.fillRect(ox + x * ms, oy + y * ms, ms, ms);
+      }
+    }
+    for (var i = 0; i < enemies.length; i++) {
+      var e = enemies[i];
+      if (e.dead) continue;
+      ctx.fillStyle = "#40f0c8";
+      ctx.fillRect(ox + (e.x * ms) - 1, oy + (e.y * ms) - 1, 2, 2);
+    }
+    ctx.fillStyle = "#ffe080";
+    ctx.fillRect(ox + (player.x * ms) - 1, oy + (player.y * ms) - 1, 3, 3);
+    ctx.strokeStyle = "#ffe080";
+    ctx.beginPath();
+    ctx.moveTo(ox + player.x * ms, oy + player.y * ms);
+    ctx.lineTo(ox + player.x * ms + Math.cos(player.angle) * 5, oy + player.y * ms + Math.sin(player.angle) * 5);
+    ctx.stroke();
+  }
+
+  function drawOverlay() {
+    ctx.textAlign = "center";
+    if (state === "title") {
+      ctx.fillStyle = "rgba(0,0,0,0.42)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#e8d090";
+      ctx.font = "bold 32px monospace";
+      ctx.fillText("CORRIDOR", 160, 68);
+      ctx.fillStyle = "#8a8070";
+      ctx.font = "10px monospace";
+      ctx.fillText("RAYCAST FPS", 160, 84);
+      ctx.fillStyle = "#e0e0d8";
+      ctx.font = "bold 12px monospace";
+      var blink = ((time * 2) | 0) % 2 === 0;
+      if (blink) ctx.fillText("CLICK TO PLAY", 160, 118);
+      ctx.fillStyle = "#7a7870";
+      ctx.font = "8px monospace";
+      ctx.fillText("WASD MOVE    MOUSE LOOK    SHIFT RUN", 160, 148);
+      ctx.fillText("CLICK / SPACE SHOOT    M MAP    N MUTE", 160, 160);
+    } else if (state === "win" || state === "dead") {
+      ctx.fillStyle = "rgba(0,0,0,0.62)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.font = "bold 22px monospace";
+      ctx.fillStyle = state === "win" ? "#70e090" : "#e05050";
+      ctx.fillText(state === "win" ? "YOU ESCAPED" : "YOU DIED", 160, 88);
+      ctx.font = "10px monospace";
+      ctx.fillStyle = "#c8c8c0";
+      ctx.fillText("CLICK OR R TO RESTART", 160, 116);
+    }
+    if (muted && state !== "title") {
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#808080";
+      ctx.font = "8px monospace";
+      ctx.fillText("MUTED", 316, 10);
+    }
+    ctx.textAlign = "left";
+  }
+
+  function render() {
+    drawWorld();
+    drawWeapon();
+    drawHUD();
+    drawMinimap();
+    drawOverlay();
+  }
+
+  // --- input ---
+  window.addEventListener("keydown", function (e) {
+    keys[e.code] = true;
+    if (e.code === "KeyM") showMap = !showMap;
+    if (e.code === "KeyN") muted = !muted;
+    if (e.code === "KeyR" && state !== "play" && state !== "title") {
+      resetGame(); state = "play"; canvas.requestPointerLock();
+    }
+    if (e.code === "Space") e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) { keys[e.code] = false; });
+
+  canvas.addEventListener("click", function () {
+    ensureAudio();
+    if (state === "title") {
+      resetGame();
+      state = "play";
+      canvas.requestPointerLock();
+      return;
+    }
+    if (state === "win" || state === "dead") {
+      resetGame();
+      state = "play";
+      canvas.requestPointerLock();
+      return;
+    }
+    canvas.requestPointerLock();
+    tryShoot();
+  });
+
+  document.addEventListener("mousemove", function (e) {
+    if (state !== "play") return;
+    if (document.pointerLockElement !== canvas) return;
+    player.angle += e.movementX * 0.0024;
+  });
+
+  function fit() {
+    var s = Math.max(1, Math.floor(Math.min(window.innerWidth / W, window.innerHeight / H)));
+    canvas.style.width = (W * s) + "px";
+    canvas.style.height = (H * s) + "px";
+  }
+  window.addEventListener("resize", fit);
+  fit();
+
+  // --- boot ---
+  parseMap();
+  initTextures();
+  resetGame();
+
+  var last = 0;
+  var acc = 0;
+  var STEP = 1000 / 60;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!last) { last = now; render(); return; }
+    acc += now - last;
+    last = now;
+    if (acc > 100) acc = 100;
+    var stepped = false;
+    while (acc >= STEP) {
+      update(STEP / 1000);
+      acc -= STEP;
+      stepped = true;
+    }
+    if (stepped) render();
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
